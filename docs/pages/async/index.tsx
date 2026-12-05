@@ -6,6 +6,7 @@ import {
   AsyncCallbacks,
   AsyncMulti,
   AsyncPromises,
+  AsyncSharedCache,
   DefaultOptions,
 } from '../../examples';
 
@@ -47,6 +48,27 @@ export default function Async() {
         raw={require('!!raw-loader!../../examples/AsyncPromises.tsx')}
       >
         <AsyncPromises />
+      </ExampleWrapper>
+    )}
+
+    ## Sharing the cache between dropdowns
+
+    When several async selects on one page search the same words, pass the
+    same OptionCache instance through the optionCache prop (a truthy
+    cacheOptions already uses a process-wide shared cache). Results are shown
+    from the cache immediately, including after re-entering the page thanks
+    to per-query localStorage persistence; concurrent identical requests
+    are coalesced into one backend call; failed requests are never stored;
+    and corrupt or legacy cache entries are isolated or migrated per word
+    so they never affect other searches.
+
+    ${(
+      <ExampleWrapper
+        label="Shared cache (two search boxes)"
+        urlPath="docs/examples/AsyncSharedCache.tsx"
+        raw={require('!!raw-loader!../../examples/AsyncSharedCache.tsx')}
+      >
+        <AsyncSharedCache />
       </ExampleWrapper>
     )}
 

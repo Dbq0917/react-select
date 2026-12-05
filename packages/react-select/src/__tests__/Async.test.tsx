@@ -4,7 +4,13 @@ import { render, fireEvent, waitFor, act } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
 import Async from '../Async';
+import { resetSharedOptionCache } from '../async/optionCache';
 import { Option, OPTIONS } from './constants';
+
+beforeEach(() => {
+  resetSharedOptionCache();
+  window.localStorage.clear();
+});
 
 test('defaults - snapshot', () => {
   const { container } = render(<Async />);
@@ -105,7 +111,7 @@ cases(
   }
 );
 
-test('to not call loadOptions again for same value when cacheOptions is true', () => {
+test('to not call loadOptions again for same value when cacheOptions is true', async () => {
   let loadOptionsSpy = jest.fn((_, callback) => callback([]));
   let { container } = render(
     <Async
@@ -138,11 +144,17 @@ test('to not call loadOptions again for same value when cacheOptions is true', (
     bubbles: true,
     cancelable: true,
   });
-  expect(loadOptionsSpy).toHaveBeenCalledTimes(2);
+  await waitFor(() => expect(loadOptionsSpy).toHaveBeenCalledTimes(2));
 });
 
-test('to create new cache for each instance', async () => {
-  let loadOptionsOne = jest.fn();
+test('to share one cached request between instances for the same value', async () => {
+  const sharedOptions = [{ label: 'a-option', value: 'a' }];
+  let loadOptionsOne = jest.fn((inputValue: string) =>
+    Promise.resolve(inputValue === 'a' ? sharedOptions : [])
+  );
+  let loadOptionsTwo = jest.fn((inputValue: string) =>
+    Promise.resolve(inputValue === 'a' ? sharedOptions : [])
+  );
   let { container: containerOne } = render(
     <Async
       classNamePrefix="react-select"
@@ -151,9 +163,12 @@ test('to create new cache for each instance', async () => {
       loadOptions={loadOptionsOne}
     />
   );
-  userEvent.type(containerOne.querySelector('input.react-select__input')!, 'a');
+  fireEvent.input(containerOne.querySelector('input.react-select__input')!, {
+    target: { value: 'a' },
+    bubbles: true,
+    cancelable: true,
+  });
 
-  let loadOptionsTwo = jest.fn();
   let { container: containerTwo } = render(
     <Async
       classNamePrefix="react-select"
@@ -163,10 +178,24 @@ test('to create new cache for each instance', async () => {
     />
   );
 
-  userEvent.type(containerTwo.querySelector('input.react-select__input')!, 'a');
+  fireEvent.input(containerTwo.querySelector('input.react-select__input')!, {
+    target: { value: 'a' },
+    bubbles: true,
+    cancelable: true,
+  });
 
-  expect(loadOptionsOne).toHaveBeenCalled();
-  expect(loadOptionsTwo).toHaveBeenCalled();
+  // The second box reuses the first box's in-flight request for the same word.
+  expect(loadOptionsOne).toHaveBeenCalledTimes(1);
+  expect(loadOptionsTwo).not.toHaveBeenCalled();
+
+  await waitFor(() => {
+    expect(containerOne.querySelectorAll('.react-select__option').length).toBe(
+      1
+    );
+    expect(containerTwo.querySelectorAll('.react-select__option').length).toBe(
+      1
+    );
+  });
 });
 
 test('in case of callbacks display the most recently-requested loaded options (if results are returned out of order)', () => {

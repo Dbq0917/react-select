@@ -2,6 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { handleInputChange } from './utils';
 import { StateManagerProps } from './useStateManager';
 import { GroupBase, InputActionMeta, OptionsOrGroups } from './types';
+import {
+  getSharedOptionCache,
+  loadOptionsAsPromise,
+} from './async/optionCache';
+import type { OptionCache } from './async/optionCache';
 
 type AsyncManagedPropKeys =
   | 'options'
@@ -17,9 +22,29 @@ export interface AsyncAdditionalProps<Option, Group extends GroupBase<Option>> {
   defaultOptions?: OptionsOrGroups<Option, Group> | boolean;
   /**
    * If cacheOptions is truthy, then the loaded data will be cached. The cache
-   * will remain until `cacheOptions` changes value.
+   * used by default is shared between Async instances on the page, coalesces
+   * concurrent requests for the same query, and persists successful results
+   * in localStorage so re-entering the page shows previous options
+   * immediately. Provide an `OptionCache` via `optionCache` to use a custom
+   * store or call `clear()` to invalidate cached entries.
    */
   cacheOptions?: any;
+  /**
+   * Source of cached options.
+   *
+   * - An `OptionCache` instance shares results and in-flight requests across
+   *   every Async select given the same instance (for example two search
+   *   boxes on one page).
+   * - `true` uses the process-wide shared cache (memory + localStorage).
+   * - When omitted, a truthy `cacheOptions` still uses the process-wide
+   *   shared cache; a falsy `cacheOptions` keeps the legacy uncached flow.
+   */
+  optionCache?: boolean | OptionCache<Option, Group>;
+  /**
+   * Called when `loadOptions` rejects or throws. The failed request is never
+   * written to the cache, so the same query can be searched again and retried.
+   */
+  onLoadOptionsError?: (error: unknown, inputValue: string) => void;
   /**
    * Function that returns a promise, which is the set of options to be used
    * once the promise resolves.
@@ -50,6 +75,8 @@ export default function useAsync<
 >({
   defaultOptions: propsDefaultOptions = false,
   cacheOptions = false,
+  optionCache: propsOptionCache,
+  onLoadOptionsError: propsOnLoadOptionsError,
   loadOptions: propsLoadOptions,
   options: propsOptions,
   isLoading: propsIsLoading = false,
@@ -102,6 +129,13 @@ export default function useAsync<
     setPrevDefaultOptions(propsDefaultOptions);
   }
 
+  const optionCache: OptionCache<Option, Group> | undefined =
+    propsOptionCache && typeof propsOptionCache !== 'boolean'
+      ? propsOptionCache
+      : propsOptionCache === true || cacheOptions
+      ? getSharedOptionCache<Option, Group>()
+      : undefined;
+
   useEffect(() => {
     mounted.current = true;
     return () => {
@@ -125,6 +159,47 @@ export default function useAsync<
 
   useEffect(() => {
     if (propsDefaultOptions === true) {
+      const initialInputValue = stateInputValue;
+
+      if (optionCache) {
+        const cachedDefaultOptions = optionCache.get(initialInputValue);
+
+        if (cachedDefaultOptions && optionCache.isFresh(initialInputValue)) {
+          setDefaultOptions(cachedDefaultOptions);
+          setIsLoading(false);
+          return;
+        }
+
+        if (!propsLoadOptions) {
+          setDefaultOptions([]);
+          setIsLoading(false);
+          return;
+        }
+
+        const request = (lastRequest.current = {});
+        setIsLoading(true);
+        optionCache
+          .fetch(initialInputValue, (query) =>
+            loadOptionsAsPromise(propsLoadOptions!, query)
+          )
+          .then((options) => {
+            if (!mounted.current) return;
+            if (request !== lastRequest.current) return;
+            lastRequest.current = undefined;
+            setDefaultOptions(options || []);
+            setIsLoading(false);
+          })
+          .catch((error: unknown) => {
+            if (!mounted.current) return;
+            if (request !== lastRequest.current) return;
+            lastRequest.current = undefined;
+            setDefaultOptions(cachedDefaultOptions || []);
+            setIsLoading(false);
+            propsOnLoadOptionsError?.(error, initialInputValue);
+          });
+        return;
+      }
+
       loadOptions(stateInputValue, (options) => {
         if (!mounted.current) return;
         setDefaultOptions(options || []);
@@ -158,31 +233,105 @@ export default function useAsync<
         setLoadedOptions(optionsCache[inputValue]);
         setIsLoading(false);
         setPassEmptyOptions(false);
-      } else {
-        const request = (lastRequest.current = {});
-        setStateInputValue(inputValue);
-        setIsLoading(true);
-        setPassEmptyOptions(!loadedInputValue);
-        loadOptions(inputValue, (options) => {
-          if (!mounted) return;
-          if (request !== lastRequest.current) return;
+        return;
+      }
+
+      if (optionCache) {
+        const cachedEntry = optionCache.getEntry(inputValue);
+        const cachedOptions = cachedEntry?.options;
+
+        // Use a successful previous result immediately (also after a page
+        // reload). A fresh entry means the value is unchanged since the last
+        // load, so no new request is triggered.
+        if (cachedOptions && optionCache.isFresh(inputValue)) {
+          // A cached query is now the active source; ignore any slower
+          // response from a previously triggered query.
+          lastRequest.current = undefined;
+          setStateInputValue(inputValue);
+          setLoadedInputValue(inputValue);
+          setLoadedOptions(cachedOptions);
+          setIsLoading(false);
+          setPassEmptyOptions(false);
+          return;
+        }
+
+        if (cachedOptions) {
+          // Stale entry: show the old results first, then revalidate.
+          setStateInputValue(inputValue);
+          setLoadedInputValue(inputValue);
+          setLoadedOptions(cachedOptions);
+          setIsLoading(true);
+          setPassEmptyOptions(false);
+        } else {
+          setStateInputValue(inputValue);
+          setIsLoading(true);
+          setPassEmptyOptions(!loadedInputValue);
+        }
+
+        if (!propsLoadOptions) {
           lastRequest.current = undefined;
           setIsLoading(false);
           setLoadedInputValue(inputValue);
-          setLoadedOptions(options || []);
+          setLoadedOptions([]);
           setPassEmptyOptions(false);
-          setOptionsCache(
-            options ? { ...optionsCache, [inputValue]: options } : optionsCache
-          );
-        });
+          return;
+        }
+
+        const request = (lastRequest.current = {});
+        optionCache
+          .fetch(inputValue, (query) =>
+            loadOptionsAsPromise(propsLoadOptions!, query)
+          )
+          .then((options) => {
+            if (!mounted.current) return;
+            if (request !== lastRequest.current) return;
+            lastRequest.current = undefined;
+            setIsLoading(false);
+            setLoadedInputValue(inputValue);
+            setLoadedOptions(options || []);
+            setPassEmptyOptions(false);
+          })
+          .catch((error: unknown) => {
+            if (!mounted.current) return;
+            if (request !== lastRequest.current) return;
+            lastRequest.current = undefined;
+            setIsLoading(false);
+            // A failed attempt is never cached; keep the last good options
+            // for this query when available instead of recording emptiness.
+            setLoadedInputValue(inputValue);
+            setLoadedOptions(cachedOptions || []);
+            setPassEmptyOptions(false);
+            propsOnLoadOptionsError?.(error, inputValue);
+          });
+        return;
       }
+
+      const request = (lastRequest.current = {});
+      setStateInputValue(inputValue);
+      setIsLoading(true);
+      setPassEmptyOptions(!loadedInputValue);
+      loadOptions(inputValue, (options) => {
+        if (!mounted) return;
+        if (request !== lastRequest.current) return;
+        lastRequest.current = undefined;
+        setIsLoading(false);
+        setLoadedInputValue(inputValue);
+        setLoadedOptions(options || []);
+        setPassEmptyOptions(false);
+        setOptionsCache(
+          options ? { ...optionsCache, [inputValue]: options } : optionsCache
+        );
+      });
     },
     [
       cacheOptions,
+      optionCache,
       loadOptions,
       loadedInputValue,
       optionsCache,
+      propsLoadOptions,
       propsOnInputChange,
+      propsOnLoadOptionsError,
     ]
   );
 
